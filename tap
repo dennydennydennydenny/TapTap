@@ -1,0 +1,802 @@
+-- RhythmGui | Per-Mode Tabs + Human Stamina/Nerves + UICorner (0.5, 0) Holds
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = pcall(function()
+	return game:GetService("VirtualInputManager")
+end) and game:GetService("VirtualInputManager") or nil
+
+local Rayfield = loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+
+local playerGui = Players.LocalPlayer:WaitForChild("PlayerGui")
+
+local CONTAINER_POS = Vector2.new(960, 512)
+local NOTE_WIDTH = 137
+local MIN_NOTE_HEIGHT = 137
+local LANE_SIZE = Vector2.new(149, 279)
+local LANE_Y = 745
+local SIZE_TOLERANCE = 1
+local POS_TOLERANCE = 2
+local SCALE_TOLERANCE = 0.01
+local ESTIMATED_SPEED_PX_PER_SEC = 900
+
+local LANES = {
+	{ index = 1, key = "D", keyCode = Enum.KeyCode.D, x = 0 },
+	{ index = 2, key = "F", keyCode = Enum.KeyCode.F, x = 149 },
+	{ index = 3, key = "J", keyCode = Enum.KeyCode.J, x = 298 },
+	{ index = 4, key = "K", keyCode = Enum.KeyCode.K, x = 448 },
+}
+
+local SYMBOL_ALIASES = {
+	[";"] = Enum.KeyCode.Semicolon,
+	["."] = Enum.KeyCode.Period,
+	[","] = Enum.KeyCode.Comma,
+	["/"] = Enum.KeyCode.Slash,
+	["'"] = Enum.KeyCode.Quote,
+	["-"] = Enum.KeyCode.Minus,
+	["="] = Enum.KeyCode.Equals,
+	["["] = Enum.KeyCode.LeftBracket,
+	["]"] = Enum.KeyCode.RightBracket,
+	["\\"] = Enum.KeyCode.BackSlash,
+	["SPACE"] = Enum.KeyCode.Space,
+}
+
+local KEYCODE_TO_LANE = {}
+
+local function rebuildKeybindMap()
+	table.clear(KEYCODE_TO_LANE)
+	for _, lane in ipairs(LANES) do
+		if lane.keyCode then
+			KEYCODE_TO_LANE[lane.keyCode] = lane
+		end
+	end
+end
+
+rebuildKeybindMap()
+
+local settings = {
+	mode = "Bot",               -- "Bot" | "Assist" | "Human"
+	earlyMs = -45,              -- base offset used by Bot/Assist
+	timingJitterMs = 12,        -- +/- ms variance applied per trigger
+	missChancePerNote = 4,      -- % chance (0..25) to skip a note
+	assistMaxEarlyMs = 60,      -- max early window Assist holds toward target
+	humanMinMs = 35,            -- Human mode range minimum (ms)
+	humanMaxMs = 55,            -- Human mode range maximum (ms)
+	staminaDrainPerHit = 1.6,   -- % stamina drained per hit note in Human mode
+	staminaRegenPerSec = 9,     -- % stamina recovered per second when not holding
+	fatigueExtraMs = 25,        -- extra ms spread added at 0% stamina
+	fatigueExtraMissPct = 12,   -- extra % miss chance added at 0% stamina
+	tapHoldSec = 0.035,         -- key-down duration for standard non-long notes
+	repressCooldown = 0.045,
+}
+
+local nerves = {
+	stamina = 100,              -- 0..100%
+}
+
+local hitNotes = setmetatable({}, { __mode = "k" })
+local heldLanes = {}          -- [laneKey] = { note = Frame, keyCode = Enum.KeyCode, laneImg = ImageLabel? }
+local pendingAssists = {}     -- [laneKey] = { lane = table, laneImg = ImageLabel?, queuedAt = number, note = Frame?, targetOffsetMs = number? }
+local tapReleaseToken = {}
+local lastPressAt = {}
+local lastNoteY = setmetatable({}, { __mode = "k" })
+local measuredSpeed = ESTIMATED_SPEED_PX_PER_SEC
+local listeningLaneIndex = nil
+local bindButtons = {}
+local mapStats = {
+	seen = 0,
+	hit = 0,
+	skipped = 0,
+}
+
+local function near(a, b, tol)
+	return math.abs(a - b) <= (tol or 1)
+end
+
+local function isLongNoteCorner(noteFrame)
+	if not noteFrame then
+		return false
+	end
+	local corner = noteFrame:FindFirstChildWhichIsA("UICorner", true)
+	if not corner then
+		return false
+	end
+	local r = corner.CornerRadius
+	return near(r.Scale, 0.5, SCALE_TOLERANCE) and near(r.Offset, 0, 0.5)
+end
+
+local function isNoteActive(noteFrame)
+	return noteFrame ~= nil
+		and noteFrame.Parent ~= nil
+		and noteFrame.Visible == true
+		and noteFrame:IsDescendantOf(game)
+end
+
+local function findContainer()
+	local rhythmGui = playerGui:FindFirstChild("RhythmGui")
+	if not rhythmGui then
+		return nil
+	end
+	local direct = rhythmGui:FindFirstChild("Frame") and rhythmGui.Frame:FindFirstChild("Frame")
+	if direct and direct:IsA("Frame") then
+		return direct
+	end
+	for _, obj in ipairs(rhythmGui:GetDescendants()) do
+		if obj:IsA("Frame")
+			and near(obj.Position.X.Offset, CONTAINER_POS.X, POS_TOLERANCE)
+			and near(obj.Position.Y.Offset, CONTAINER_POS.Y, POS_TOLERANCE) then
+			return obj
+		end
+	end
+	return nil
+end
+
+local function findLaneImage(container, xOffset)
+	for _, obj in ipairs(container:GetDescendants()) do
+		if obj:IsA("ImageLabel")
+			and near(obj.Position.X.Offset, xOffset, POS_TOLERANCE)
+			and near(obj.Position.Y.Offset, LANE_Y, POS_TOLERANCE)
+			and near(obj.Size.X.Offset, LANE_SIZE.X, SIZE_TOLERANCE)
+			and near(obj.Size.Y.Offset, LANE_SIZE.Y, SIZE_TOLERANCE) then
+			return obj
+		end
+	end
+	return nil
+end
+
+local function isNoteFrame(obj, container)
+	if obj == container or not obj:IsA("Frame") or not obj.Visible or hitNotes[obj] then
+		return false
+	end
+	local sx = obj.Size.X.Offset
+	local sy = obj.Size.Y.Offset
+	return near(sx, NOTE_WIDTH, SIZE_TOLERANCE) and sy >= (MIN_NOTE_HEIGHT - SIZE_TOLERANCE)
+end
+
+local function setKeyDown(keyCode, down)
+	if VirtualInputManager and keyCode then
+		VirtualInputManager:SendKeyEvent(down, keyCode, false, game)
+	end
+end
+
+local function setLaneHighlight(laneImg, active)
+	if not laneImg or not laneImg.Parent then
+		return
+	end
+	TweenService:Create(laneImg, TweenInfo.new(0.05, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+		ImageColor3 = active and Color3.fromRGB(170, 225, 255) or Color3.fromRGB(255, 255, 255),
+	}):Play()
+end
+
+local function setMode(newMode)
+	settings.mode = newMode
+	table.clear(pendingAssists)
+	if newMode == "Human" then
+		for key, hold in pairs(heldLanes) do
+			heldLanes[key] = nil
+			setKeyDown(hold.keyCode, false)
+			setLaneHighlight(hold.laneImg, false)
+		end
+	end
+end
+
+local function parseKeyCode(inputText)
+	if typeof(inputText) == "EnumItem" and inputText.EnumType == Enum.KeyCode then
+		return inputText, inputText.Name
+	end
+	local cleaned = string.upper(string.gsub(tostring(inputText or ""), "%s+", ""))
+	if cleaned == "" then
+		return nil, nil
+	end
+	if SYMBOL_ALIASES[cleaned] then
+		local kc = SYMBOL_ALIASES[cleaned]
+		return kc, kc.Name
+	end
+	for _, item in ipairs(Enum.KeyCode:GetEnumItems()) do
+		if string.upper(item.Name) == cleaned then
+			return item, item.Name
+		end
+	end
+	return nil, nil
+end
+
+local function refreshBindButtonLabel(laneIndex)
+	local lane = LANES[laneIndex]
+	local btn = bindButtons[laneIndex]
+	if lane and btn and btn.Set then
+		btn:Set("Lane " .. laneIndex .. " Bind: [" .. lane.key .. "] (Click to Capture)")
+	end
+end
+
+local function setLaneKey(laneIndex, keyInput, showNotify)
+	local lane = LANES[laneIndex]
+	if not lane then
+		return false
+	end
+	local keyCode, canonicalName = parseKeyCode(keyInput)
+	if not keyCode then
+		if showNotify then
+			Rayfield:Notify({
+				Title = "Invalid Keybind",
+				Content = "Could not recognize '" .. tostring(keyInput) .. "'.",
+				Duration = 2.5,
+			})
+		end
+		return false
+	end
+
+	if heldLanes[lane.key] then
+		local hold = heldLanes[lane.key]
+		heldLanes[lane.key] = nil
+		setKeyDown(hold.keyCode, false)
+		setLaneHighlight(hold.laneImg, false)
+	end
+
+	lane.key = canonicalName
+	lane.keyCode = keyCode
+	rebuildKeybindMap()
+	refreshBindButtonLabel(laneIndex)
+
+	if showNotify then
+		Rayfield:Notify({
+			Title = "Keybind Updated",
+			Content = "Lane " .. laneIndex .. " set to " .. canonicalName,
+			Duration = 2,
+		})
+	end
+	return true
+end
+
+local function getFatigueRatio()
+	return math.clamp(1 - (nerves.stamina / 100), 0, 1)
+end
+
+local function sampleJitteredOffsetMs(baseMs)
+	local jitter = settings.timingJitterMs
+	if jitter <= 0 then
+		return baseMs
+	end
+	return baseMs + ((math.random() * 2 - 1) * jitter)
+end
+
+local function sampleHumanRangeMs()
+	local fatigue = getFatigueRatio()
+	local low = math.min(settings.humanMinMs, settings.humanMaxMs)
+	local high = math.max(settings.humanMinMs, settings.humanMaxMs) + (fatigue * settings.fatigueExtraMs)
+	local baseSample = (low == high) and low or (low + (math.random() * (high - low)))
+	return sampleJitteredOffsetMs(baseSample)
+end
+
+local function shouldSkipNote(noteFrame, isHumanMode)
+	if not noteFrame then
+		return false
+	end
+	local effectiveMissPct = settings.missChancePerNote
+	if isHumanMode then
+		effectiveMissPct = effectiveMissPct + (getFatigueRatio() * settings.fatigueExtraMissPct)
+	end
+	if effectiveMissPct <= 0 then
+		return false
+	end
+	mapStats.seen += 1
+	if (math.random() * 100) < effectiveMissPct then
+		hitNotes[noteFrame] = true
+		mapStats.skipped += 1
+		return true
+	end
+	return false
+end
+
+local function engageLaneInput(lane, laneImg, noteFrame, isHumanMode)
+	if heldLanes[lane.key] then
+		return
+	end
+
+	local now = os.clock()
+	if (now - (lastPressAt[lane.key] or 0)) < settings.repressCooldown then
+		return
+	end
+	lastPressAt[lane.key] = now
+
+	if noteFrame then
+		hitNotes[noteFrame] = true
+		mapStats.hit += 1
+		if isHumanMode then
+			nerves.stamina = math.max(0, nerves.stamina - settings.staminaDrainPerHit)
+		end
+	end
+
+	local isLong = isLongNoteCorner(noteFrame)
+	setKeyDown(lane.keyCode, true)
+	setLaneHighlight(laneImg, true)
+
+	if isLong and noteFrame then
+		tapReleaseToken[lane.key] = (tapReleaseToken[lane.key] or 0) + 1
+		heldLanes[lane.key] = {
+			note = noteFrame,
+			keyCode = lane.keyCode,
+			laneImg = laneImg,
+		}
+	else
+		local token = (tapReleaseToken[lane.key] or 0) + 1
+		tapReleaseToken[lane.key] = token
+		task.delay(settings.tapHoldSec, function()
+			if tapReleaseToken[lane.key] == token and not heldLanes[lane.key] then
+				setKeyDown(lane.keyCode, false)
+				setLaneHighlight(laneImg, false)
+			end
+		end)
+	end
+end
+
+local function getNotesInLane(container, laneImg, shiftPx)
+	local lPos = laneImg.AbsolutePosition
+	local lSize = laneImg.AbsoluteSize
+	local laneLeft = lPos.X
+	local laneRight = lPos.X + lSize.X
+	local topHalfStart = lPos.Y - shiftPx
+	local topHalfEnd = (lPos.Y + lSize.Y * 0.5) - shiftPx
+
+	local matched = {}
+	for _, obj in ipairs(container:GetDescendants()) do
+		if isNoteFrame(obj, container) then
+			local nPos = obj.AbsolutePosition
+			local nSize = obj.AbsoluteSize
+			local nCenterX = nPos.X + (nSize.X * 0.5)
+			local nBottomY = nPos.Y + nSize.Y
+
+			local inLaneX = nCenterX >= laneLeft and nCenterX <= laneRight
+			local inTopHalfY = nBottomY >= topHalfStart and nPos.Y <= topHalfEnd
+			if inLaneX and inTopHalfY then
+				table.insert(matched, obj)
+			end
+		end
+	end
+	return matched
+end
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if listeningLaneIndex then
+		if input.UserInputType == Enum.UserInputType.Keyboard and input.KeyCode ~= Enum.KeyCode.Unknown then
+			local targetIdx = listeningLaneIndex
+			listeningLaneIndex = nil
+			setLaneKey(targetIdx, input.KeyCode, true)
+		end
+		return
+	end
+
+	if gameProcessed or UserInputService:GetFocusedTextBox() then
+		return
+	end
+
+	local lane = KEYCODE_TO_LANE[input.KeyCode]
+	if not lane then
+		return
+	end
+
+	if settings.mode == "Human" then
+		setLaneHighlight(findLaneImage(findContainer() or playerGui, lane.x), true)
+		local container = findContainer()
+		local laneImg = container and findLaneImage(container, lane.x)
+		if container and laneImg then
+			local sampledMs = sampleHumanRangeMs()
+			local shiftPx = (sampledMs / 1000) * measuredSpeed
+			local targetY = (laneImg.AbsolutePosition.Y + laneImg.AbsoluteSize.Y * 0.5) - shiftPx
+			local lPos, lSize = laneImg.AbsolutePosition, laneImg.AbsoluteSize
+
+			local closestNote
+			local closestDist = math.huge
+			for _, obj in ipairs(container:GetDescendants()) do
+				if isNoteFrame(obj, container) then
+					local nPos, nSize = obj.AbsolutePosition, obj.AbsoluteSize
+					local centerX = nPos.X + nSize.X * 0.5
+					if centerX >= lPos.X and centerX <= lPos.X + lSize.X then
+						local distAbove = targetY - (nPos.Y + nSize.Y * 0.5)
+						if distAbove >= 0 and distAbove <= (0.12 * measuredSpeed) and distAbove < closestDist then
+							closestDist = distAbove
+							closestNote = obj
+						end
+					end
+				end
+			end
+
+			if closestNote then
+				pendingAssists[lane.key] = {
+					lane = lane,
+					laneImg = laneImg,
+					note = closestNote,
+					queuedAt = os.clock(),
+					targetOffsetMs = sampledMs,
+				}
+			end
+		end
+		return
+	end
+
+	if settings.mode ~= "Assist" then
+		return
+	end
+
+	local container = findContainer()
+	local laneImg = container and findLaneImage(container, lane.x)
+	if not container or not laneImg then
+		return
+	end
+
+	local earlyShiftPx = (sampleJitteredOffsetMs(settings.earlyMs) / 1000) * measuredSpeed
+	local targetY = (laneImg.AbsolutePosition.Y + laneImg.AbsoluteSize.Y * 0.5) - earlyShiftPx
+	local maxEarlyPx = (settings.assistMaxEarlyMs / 1000) * measuredSpeed
+
+	local closestNote
+	local closestDist = math.huge
+	local lPos, lSize = laneImg.AbsolutePosition, laneImg.AbsoluteSize
+
+	for _, obj in ipairs(container:GetDescendants()) do
+		if isNoteFrame(obj, container) then
+			local nPos, nSize = obj.AbsolutePosition, obj.AbsoluteSize
+			local centerX = nPos.X + nSize.X * 0.5
+			if centerX >= lPos.X and centerX <= lPos.X + lSize.X then
+				local distAbove = targetY - (nPos.Y + nSize.Y * 0.5)
+				if distAbove >= 0 and distAbove <= maxEarlyPx and distAbove < closestDist then
+					closestDist = distAbove
+					closestNote = obj
+				end
+			end
+		end
+	end
+
+	if closestNote then
+		pendingAssists[lane.key] = {
+			lane = lane,
+			laneImg = laneImg,
+			note = closestNote,
+			queuedAt = os.clock(),
+		}
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	local lane = KEYCODE_TO_LANE[input.KeyCode]
+	if not lane then
+		return
+	end
+	if not heldLanes[lane.key] then
+		setLaneHighlight(findLaneImage(findContainer() or playerGui, lane.x), false)
+		pendingAssists[lane.key] = nil
+	end
+end)
+
+-- Rayfield Window with Dedicated Mode Tabs
+local Window = Rayfield:CreateWindow({
+	Name = "4K Rhythm Controller",
+	LoadingTitle = "RhythmGui Controller",
+	LoadingSubtitle = "Bot • Assist • Human Nerves",
+	ConfigurationSaving = {
+		Enabled = false,
+	},
+})
+
+-- BOT TAB
+local BotTab = Window:CreateTab("Bot", 0)
+BotTab:CreateSection("Bot Automation")
+
+BotTab:CreateButton({
+	Name = "Activate Bot Mode",
+	Callback = function()
+		setMode("Bot")
+		Rayfield:Notify({ Title = "Mode Active", Content = "Switched to Bot mode.", Duration = 1.5 })
+	end,
+})
+
+BotTab:CreateSlider({
+	Name = "Bot Offset",
+	Range = { -120, 120 },
+	Increment = 5,
+	Suffix = "ms",
+	CurrentValue = settings.earlyMs,
+	Flag = "BotEarlyOffsetMs",
+	Callback = function(Value)
+		settings.earlyMs = Value
+	end,
+})
+
+BotTab:CreateSlider({
+	Name = "Bot Timing Jitter",
+	Range = { 0, 40 },
+	Increment = 1,
+	Suffix = "ms",
+	CurrentValue = settings.timingJitterMs,
+	Flag = "BotTimingJitterMs",
+	Callback = function(Value)
+		settings.timingJitterMs = Value
+	end,
+})
+
+BotTab:CreateSlider({
+	Name = "Bot Miss Chance",
+	Range = { 0, 25 },
+	Increment = 1,
+	Suffix = "%",
+	CurrentValue = settings.missChancePerNote,
+	Flag = "BotMissChance",
+	Callback = function(Value)
+		settings.missChancePerNote = Value
+	end,
+})
+
+BotTab:CreateButton({
+	Name = "Reset Map Stats (Show Hits/Skips)",
+	Callback = function()
+		local hitCount = mapStats.hit
+		local skipCount = mapStats.skipped
+		mapStats.seen = 0
+		mapStats.hit = 0
+		mapStats.skipped = 0
+		Rayfield:Notify({
+			Title = "Map Session Reset",
+			Content = string.format("Previous map: %d hit, %d skipped", hitCount, skipCount),
+			Duration = 3,
+		})
+	end,
+})
+
+-- ASSIST TAB
+local AssistTab = Window:CreateTab("Assist", 0)
+AssistTab:CreateSection("Assist Timing & Window")
+
+AssistTab:CreateButton({
+	Name = "Activate Assist Mode",
+	Callback = function()
+		setMode("Assist")
+		Rayfield:Notify({ Title = "Mode Active", Content = "Switched to Assist mode.", Duration = 1.5 })
+	end,
+})
+
+AssistTab:CreateSlider({
+	Name = "Assist Target Offset",
+	Range = { -120, 120 },
+	Increment = 5,
+	Suffix = "ms",
+	CurrentValue = settings.earlyMs,
+	Flag = "AssistTargetOffsetMs",
+	Callback = function(Value)
+		settings.earlyMs = Value
+	end,
+})
+
+AssistTab:CreateSlider({
+	Name = "Assist Early Catch Window",
+	Range = { 10, 140 },
+	Increment = 5,
+	Suffix = "ms",
+	CurrentValue = settings.assistMaxEarlyMs,
+	Flag = "AssistMaxEarlyMs",
+	Callback = function(Value)
+		settings.assistMaxEarlyMs = Value
+	end,
+})
+
+AssistTab:CreateSlider({
+	Name = "Assist Jitter",
+	Range = { 0, 40 },
+	Increment = 1,
+	Suffix = "ms",
+	CurrentValue = settings.timingJitterMs,
+	Flag = "AssistJitterMs",
+	Callback = function(Value)
+		settings.timingJitterMs = Value
+	end,
+})
+
+-- HUMAN TAB
+local HumanTab = Window:CreateTab("Human", 0)
+HumanTab:CreateSection("Human Timing Range & Nerves / Stamina")
+
+HumanTab:CreateButton({
+	Name = "Activate Human Mode",
+	Callback = function()
+		setMode("Human")
+		Rayfield:Notify({ Title = "Mode Active", Content = "Switched to Human mode.", Duration = 1.5 })
+	end,
+})
+
+HumanTab:CreateSlider({
+	Name = "Human Range Min",
+	Range = { -100, 120 },
+	Increment = 1,
+	Suffix = "ms",
+	CurrentValue = settings.humanMinMs,
+	Flag = "HumanRangeMinMs",
+	Callback = function(Value)
+		settings.humanMinMs = Value
+		if settings.humanMaxMs < settings.humanMinMs then
+			settings.humanMaxMs = settings.humanMinMs
+		end
+	end,
+})
+
+HumanTab:CreateSlider({
+	Name = "Human Range Max",
+	Range = { -100, 120 },
+	Increment = 1,
+	Suffix = "ms",
+	CurrentValue = settings.humanMaxMs,
+	Flag = "HumanRangeMaxMs",
+	Callback = function(Value)
+		settings.humanMaxMs = Value
+		if settings.humanMinMs > settings.humanMaxMs then
+			settings.humanMinMs = settings.humanMaxMs
+		end
+	end,
+})
+
+HumanTab:CreateSlider({
+	Name = "Stamina Drain / Hit",
+	Range = { 0, 10 },
+	Increment = 0.2,
+	Suffix = "%",
+	CurrentValue = settings.staminaDrainPerHit,
+	Flag = "StaminaDrainPerHit",
+	Callback = function(Value)
+		settings.staminaDrainPerHit = Value
+	end,
+})
+
+HumanTab:CreateSlider({
+	Name = "Stamina Regen / Sec",
+	Range = { 0, 30 },
+	Increment = 1,
+	Suffix = "%/s",
+	CurrentValue = settings.staminaRegenPerSec,
+	Flag = "StaminaRegenPerSec",
+	Callback = function(Value)
+		settings.staminaRegenPerSec = Value
+	end,
+})
+
+HumanTab:CreateSlider({
+	Name = "Low-Stamina Spread",
+	Range = { 0, 60 },
+	Increment = 1,
+	Suffix = "ms",
+	CurrentValue = settings.fatigueExtraMs,
+	Flag = "FatigueExtraMs",
+	Callback = function(Value)
+		settings.fatigueExtraMs = Value
+	end,
+})
+
+HumanTab:CreateButton({
+	Name = "Check Stamina / Recover to 100%",
+	Callback = function()
+		local current = nerves.stamina
+		nerves.stamina = 100
+		Rayfield:Notify({
+			Title = "Human Nerves / Stamina",
+			Content = string.format("Was %.1f%% stamina — restored to 100%%.", current),
+			Duration = 2.5,
+		})
+	end,
+})
+
+-- KEYBINDS TAB
+local KeybindsTab = Window:CreateTab("Keybinds", 0)
+KeybindsTab:CreateSection("Press Button & Tap Key, or Type Key + Enter")
+
+for i, lane in ipairs(LANES) do
+	bindButtons[i] = KeybindsTab:CreateButton({
+		Name = "Lane " .. i .. " Bind: [" .. lane.key .. "] (Click to Capture)",
+		Callback = function()
+			listeningLaneIndex = i
+			if bindButtons[i] and bindButtons[i].Set then
+				bindButtons[i]:Set("Lane " .. i .. ": Press any key now...")
+			end
+		end,
+	})
+
+	KeybindsTab:CreateInput({
+		Name = "Lane " .. i .. " Manual Key",
+		PlaceholderText = "Type key (e.g. D, F, J, K, ;)",
+		RemoveTextAfterFocusLost = false,
+		Enter = true,
+		Flag = "LaneBindText_" .. i,
+		Callback = function(Text)
+			setLaneKey(i, Text, true)
+		end,
+	})
+end
+
+RunService.RenderStepped:Connect(function(dt)
+	-- Regenerate human stamina when no lane is currently held
+	if dt > 0 and next(heldLanes) == nil and nerves.stamina < 100 then
+		nerves.stamina = math.min(100, nerves.stamina + (settings.staminaRegenPerSec * dt))
+	end
+
+	-- Hold UICorner (0.5, 0) long notes until the note disappears or hides
+	for laneKey, hold in pairs(heldLanes) do
+		if not isNoteActive(hold.note) then
+			heldLanes[laneKey] = nil
+			setKeyDown(hold.keyCode, false)
+			setLaneHighlight(hold.laneImg, false)
+		end
+	end
+
+	if settings.mode == "Human" then
+		for laneKey, pending in pairs(pendingAssists) do
+			local note = pending.note
+			local laneImg = pending.laneImg
+			if not isNoteActive(note) or not laneImg then
+				pendingAssists[laneKey] = nil
+			else
+				local shiftPx = ((pending.targetOffsetMs or settings.humanMinMs) / 1000) * measuredSpeed
+				local targetY = (laneImg.AbsolutePosition.Y + laneImg.AbsoluteSize.Y * 0.5) - shiftPx
+				local noteCenterY = note.AbsolutePosition.Y + note.AbsoluteSize.Y * 0.5
+				if noteCenterY >= targetY then
+					pendingAssists[laneKey] = nil
+					if not shouldSkipNote(note, true) then
+						engageLaneInput(pending.lane, laneImg, note, true)
+					end
+				elseif (os.clock() - pending.queuedAt) > 0.35 then
+					pendingAssists[laneKey] = nil
+				end
+			end
+		end
+		return
+	end
+
+	local container = findContainer()
+	if not container then
+		return
+	end
+
+	local notes = {}
+	for _, obj in ipairs(container:GetDescendants()) do
+		if isNoteFrame(obj, container) then
+			table.insert(notes, obj)
+			if dt > 0 and lastNoteY[obj] then
+				local dy = obj.AbsolutePosition.Y - lastNoteY[obj]
+				if dy > 0 then
+					measuredSpeed = measuredSpeed * 0.85 + (dy / dt) * 0.15
+				end
+			end
+			lastNoteY[obj] = obj.AbsolutePosition.Y
+		end
+	end
+
+	local earlyShiftPx = (sampleJitteredOffsetMs(settings.earlyMs) / 1000) * measuredSpeed
+
+	if settings.mode == "Assist" then
+		for laneKey, pending in pairs(pendingAssists) do
+			local note = pending.note
+			local laneImg = pending.laneImg
+			if not isNoteActive(note) or not laneImg then
+				pendingAssists[laneKey] = nil
+			else
+				local targetY = (laneImg.AbsolutePosition.Y + laneImg.AbsoluteSize.Y * 0.5) - earlyShiftPx
+				local noteCenterY = note.AbsolutePosition.Y + note.AbsoluteSize.Y * 0.5
+				if noteCenterY >= targetY then
+					pendingAssists[laneKey] = nil
+					if not shouldSkipNote(note, false) then
+						engageLaneInput(pending.lane, laneImg, note, false)
+					end
+				elseif (os.clock() - pending.queuedAt) > 0.35 then
+					pendingAssists[laneKey] = nil
+				end
+			end
+		end
+		return
+	end
+
+	for _, lane in ipairs(LANES) do
+		local laneImg = findLaneImage(container, lane.x)
+		if laneImg and laneImg.Visible then
+			local matched = getNotesInLane(container, laneImg, earlyShiftPx)
+			for _, note in ipairs(matched) do
+				if not shouldSkipNote(note, false) then
+					engageLaneInput(lane, laneImg, note, false)
+				end
+			end
+		end
+	end
+end)
